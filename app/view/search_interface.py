@@ -22,6 +22,7 @@ from ..common.qfluentwidgets import (SmoothScrollArea, PushButton, ToolButton, I
 from app.common.style_sheet import StyleSheet, ColorChangeable
 from app.common.icons import Icon
 from app.common.config import cfg
+from app.common.logger import logger
 from app.common.signals import signalBus
 from app.components.champion_icon_widget import RoundIcon, RoundedLabel
 from app.components.search_line_edit import SearchLineEdit
@@ -1254,7 +1255,13 @@ class SearchInterface(SeraphineInterface):
                 games = await getSummonerGamesCompat(self.puuid, 0, 19)
             except SummonerGamesNotFound:
                 games = []
+                emptyReason = "这位召唤师近期没有匹配记录"
+            except Exception as e:
+                games = []
+                emptyReason = f"战绩查询暂时不可用: {e}"
+                logger.error(f"loadGames: getSummonerGamesCompat failed, puuid={self.puuid}: {e!r}", TAG)
             else:
+                emptyReason = None
                 games = await parseGamesDataConcurrently(games['games'])
 
             if len(games) == 0:
@@ -1262,6 +1269,14 @@ class SearchInterface(SeraphineInterface):
                 self.gamesView.gamesTab.prevButton.setVisible(False)
                 self.filterComboBox.setEnabled(False)
                 self.gamesView.setLoadingPageEnable(False)
+                if emptyReason:
+                    InfoBar.warning(
+                        self.tr("战绩为空"),
+                        self.tr(emptyReason),
+                        orient=Qt.Horizontal,
+                        duration=4000,
+                        position=InfoBarPosition.BOTTOM_RIGHT,
+                        parent=self.window())
                 return False
 
             self.gamesView.gamesTab.updateQueueIdMap(games)

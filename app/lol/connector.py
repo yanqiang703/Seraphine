@@ -79,6 +79,14 @@ def retry(count=5, retry_sep=0):
             logger.debug(f"args = {params_dict}|kwargs = {kwargs}", TAG)
             # logger.debug(f"args = {args[1:]}|kwargs = {kwargs}", TAG)
 
+            # close() 会把 semaphore/lcuSess 重置为 None,
+            # 此时若还有 flight 中的请求带 retry 装饰器进入,
+            # async with connector.semaphore 会直接炸 TypeError,
+            # 而不是正常的 ReferenceError -- 先挡一层
+            if connector.semaphore is None or connector.lcuSess is None:
+                raise ReferenceError(
+                    f"connector not ready when calling {func.__name__}")
+
             with connector.dqLock:
                 req_obj = PastRequest(
                     func.__name__,
@@ -88,7 +96,7 @@ def retry(count=5, retry_sep=0):
                 connector.callStack.append(req_obj)
 
             exce = None
-            for _ in range(count):
+            for attempt in range(count):
                 try:
                     async with connector.semaphore:
                         res = await func(*args, **kwargs)
@@ -308,9 +316,13 @@ class LolClientConnector(QObject):
         self.__init__()
 
     async def __initSessions(self):
+        # LCU 是本地接口 (127.0.0.1), 5 秒超时已经非常充裕;
+        # 以前没设 timeout, aiohttp 默认 300s, 客户端卡顿时 retry 会等待几十分钟
+        lcuTimeout = aiohttp.ClientTimeout(total=5)
         self.lcuSess = aiohttp.ClientSession(
             base_url=f'https://127.0.0.1:{self.port}',
-            auth=aiohttp.BasicAuth('riot', self.token)
+            auth=aiohttp.BasicAuth('riot', self.token),
+            timeout=lcuTimeout,
         )
 
         if not self.server:
@@ -1324,18 +1336,21 @@ class LolClientConnector(QObject):
             'count': endIdx - begIdx + 1,
         }
 
-        # 晚间高峰 (艾欧尼亚/黑色玫瑰) SGP 常见 429/5xx/超时, 短暂退避重试可恢复;
-        # 三次都失败才向上抛, 由调用方回退 LCU 或留空
+        # SGP 常见 429/5xx/超时; 4xx (非 transient) 直接 fail,
+        # 5xx/超时重试 1 次 (总共 2 次), 尽快让调用方回退 LCU
         lastError = None
-        for attempt in range(3):
+        for attempt in range(2):
             if attempt:
-                await asyncio.sleep(0.4 * attempt)
+                await asyncio.sleep(0.3)
 
             try:
                 res = await self.__sgp__get(url, params)
                 status = res.status
                 if status != 200:
                     res.release()
+                    if 400 <= status < 500 and status != 429:
+                        # 4xx 非限流直接 fail
+                        raise RuntimeError(f"SGP HTTP {status} (non-transient)")
                     lastError = f"HTTP {status}"
                     logger.error(
                         f"SGP match history HTTP {status}, "
