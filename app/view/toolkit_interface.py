@@ -1,6 +1,8 @@
 import asyncio
+import json
 import os
 import random
+import shutil
 import time
 from datetime import datetime
 
@@ -10,16 +12,17 @@ from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QStackedWidget,
                              QTableWidgetItem, QAbstractItemView, QSizePolicy,
-                             QLabel, QFrame, QGridLayout)
+                             QLabel, QFrame, QGridLayout, QFileDialog)
 from qfluentwidgets import TransparentToolButton, HyperlinkButton
 
 from app.common.qfluentwidgets import (Pivot, TableWidget, SimpleCardWidget,
                                        SearchLineEdit, CheckBox, PrimaryPushButton,
                                        PushButton, BodyLabel, StrongBodyLabel,
                                        CaptionLabel, InfoBar, InfoBarPosition,
-                                       MessageBox, FluentIcon)
+                                       MessageBox, FluentIcon, LineEdit)
 from app.common.signals import signalBus
 from app.common.logger import logger
+from app.common.config import cfg, LOCAL_PATH
 from app.common.style_sheet import StyleSheet
 from app.components.seraphine_interface import SeraphineInterface
 from app.components.champion_icon_widget import RoundIcon
@@ -916,6 +919,249 @@ class SkinPage(QWidget):
 
 
 # ---------------------------------------------------------------------------
+# 地图管理
+# ---------------------------------------------------------------------------
+
+class MapPage(QWidget):
+    """地图 mod 管理: 备份游戏目录同名文件并替换, 支持一键还原"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+        self.root = QVBoxLayout(self)
+        self.root.setContentsMargins(0, 0, 0, 0)
+        self.root.setSpacing(12)
+
+        card = SimpleCardWidget(self)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(12)
+
+        lay.addWidget(StrongBodyLabel("地图管理"))
+
+        tip = CaptionLabel(
+            "选择地图包文件夹，其中文件会按相对路径替换游戏目录内的同名文件；"
+            "安装前自动备份原文件，可随时一键还原。")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        gameRow = QHBoxLayout()
+        gameRow.addWidget(BodyLabel("游戏目录"))
+        self.gameDirEdit = LineEdit()
+        self.gameDirEdit.setReadOnly(True)
+        self.gameDirEdit.setPlaceholderText("选择游戏客户端所在目录")
+        gameBtn = PushButton("选择")
+        gameBtn.clicked.connect(self.__chooseGameDir)
+        gameRow.addWidget(self.gameDirEdit, 1)
+        gameRow.addWidget(gameBtn)
+        lay.addLayout(gameRow)
+
+        mapRow = QHBoxLayout()
+        mapRow.addWidget(BodyLabel("地图包"))
+        self.mapDirEdit = LineEdit()
+        self.mapDirEdit.setReadOnly(True)
+        self.mapDirEdit.setPlaceholderText("选择地图 mod 文件夹")
+        mapBtn = PushButton("选择")
+        mapBtn.clicked.connect(self.__chooseMapDir)
+        mapRow.addWidget(self.mapDirEdit, 1)
+        mapRow.addWidget(mapBtn)
+        lay.addLayout(mapRow)
+
+        opRow = QHBoxLayout()
+        installBtn = PrimaryPushButton("安装地图")
+        installBtn.clicked.connect(self.__onInstall)
+        restoreBtn = PushButton("还原原版")
+        restoreBtn.clicked.connect(self.__onRestore)
+        opRow.addWidget(installBtn)
+        opRow.addWidget(restoreBtn)
+        opRow.addStretch()
+        lay.addLayout(opRow)
+
+        self.statusLabel = CaptionLabel("")
+        lay.addWidget(self.statusLabel)
+
+        warn = CaptionLabel(
+            "注意：此功能会修改游戏本地文件，可能被客户端校验还原或触发账号惩罚，"
+            "风险自负；请在退出游戏客户端后操作。")
+        warn.setWordWrap(True)
+        lay.addWidget(warn)
+
+        self.root.addWidget(card)
+        self.root.addStretch()
+
+        self.gameDirEdit.setText(cfg.get(cfg.mapGameFolder) or "")
+        self.mapDirEdit.setText(cfg.get(cfg.mapPackagePath) or "")
+        self.__refreshStatus()
+
+    # -- 工具 --
+
+    @property
+    def backupDir(self):
+        return os.path.join(LOCAL_PATH, "map_backup")
+
+    def __manifestPath(self):
+        return os.path.join(self.backupDir, "manifest.json")
+
+    def __refreshStatus(self):
+        m = self.__readManifest()
+        if m:
+            t = m.get("time", "")
+            n = len(m.get("files", []))
+            self.statusLabel.setText(f"当前状态：已安装地图（备份于 {t}，共替换 {n} 个文件）")
+        else:
+            self.statusLabel.setText("当前状态：未安装地图")
+
+    def __readManifest(self):
+        try:
+            with open(self.__manifestPath(), "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    # -- 选择路径 --
+
+    def __chooseGameDir(self):
+        d = QFileDialog.getExistingDirectory(self, "选择游戏目录",
+                                             cfg.get(cfg.mapGameFolder) or "")
+        if d:
+            cfg.set(cfg.mapGameFolder, d)
+            self.gameDirEdit.setText(d)
+
+    def __chooseMapDir(self):
+        d = QFileDialog.getExistingDirectory(self, "选择地图包文件夹",
+                                             cfg.get(cfg.mapPackagePath) or "")
+        if d:
+            cfg.set(cfg.mapPackagePath, d)
+            self.mapDirEdit.setText(d)
+
+    # -- 安装 / 还原 --
+
+    def __collectFiles(self, folder):
+        """收集地图包内全部文件的 (相对路径, 绝对路径)"""
+        result = []
+        for dirpath, _, filenames in os.walk(folder):
+            for name in filenames:
+                src = os.path.join(dirpath, name)
+                rel = os.path.relpath(src, folder)
+                result.append((rel, src))
+        return result
+
+    def __doRestore(self):
+        """按备份清单还原, 返回 (成功数, 失败异常)"""
+        m = self.__readManifest()
+        if not m:
+            return 0, None
+
+        gameDir = m.get("gameDir", "")
+        ok = 0
+        for rel in m.get("files", []):
+            src = os.path.join(self.backupDir, rel)
+            dst = os.path.join(gameDir, rel)
+            try:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+                ok += 1
+            except Exception:
+                pass
+        shutil.rmtree(self.backupDir, ignore_errors=True)
+        return ok, None
+
+    def __onInstall(self):
+        gameDir = self.gameDirEdit.text().strip()
+        mapDir = self.mapDirEdit.text().strip()
+
+        if not os.path.isdir(gameDir):
+            InfoBar.warning("提示", "请先选择有效的游戏目录", orient=Qt.Horizontal,
+                            isClosable=True, position=InfoBarPosition.TOP_RIGHT,
+                            duration=2500, parent=self.window())
+            return
+        if not os.path.isdir(mapDir):
+            InfoBar.warning("提示", "请先选择有效的地图包文件夹", orient=Qt.Horizontal,
+                            isClosable=True, position=InfoBarPosition.TOP_RIGHT,
+                            duration=2500, parent=self.window())
+            return
+
+        files = self.__collectFiles(mapDir)
+        if not files:
+            InfoBar.warning("提示", "地图包内没有文件", orient=Qt.Horizontal,
+                            isClosable=True, position=InfoBarPosition.TOP_RIGHT,
+                            duration=2500, parent=self.window())
+            return
+
+        # 已安装过则先还原, 避免备份被二次覆盖
+        if self.__readManifest():
+            self.__doRestore()
+
+        os.makedirs(self.backupDir, exist_ok=True)
+        installed, skipped = [], 0
+        try:
+            for rel, src in files:
+                dst = os.path.join(gameDir, rel)
+                if not os.path.isfile(dst):
+                    skipped += 1
+                    continue
+                bak = os.path.join(self.backupDir, rel)
+                os.makedirs(os.path.dirname(bak), exist_ok=True)
+                shutil.copy2(dst, bak)   # 备份原文件
+                shutil.copy2(src, dst)   # 替换
+                installed.append(rel)
+        except PermissionError:
+            shutil.rmtree(self.backupDir, ignore_errors=True)
+            InfoBar.error("安装失败", "游戏文件被占用，请先退出游戏客户端和 WeGame 再试",
+                          orient=Qt.Horizontal, isClosable=True,
+                          position=InfoBarPosition.TOP_RIGHT,
+                          duration=4000, parent=self.window())
+            self.__refreshStatus()
+            return
+        except Exception as e:
+            shutil.rmtree(self.backupDir, ignore_errors=True)
+            InfoBar.error("安装失败", str(e), orient=Qt.Horizontal,
+                          isClosable=True, position=InfoBarPosition.TOP_RIGHT,
+                          duration=4000, parent=self.window())
+            self.__refreshStatus()
+            return
+
+        if not installed:
+            shutil.rmtree(self.backupDir, ignore_errors=True)
+            InfoBar.warning("安装失败",
+                            "地图包内没有与游戏目录同名的文件，请确认地图包结构",
+                            orient=Qt.Horizontal, isClosable=True,
+                            position=InfoBarPosition.TOP_RIGHT,
+                            duration=4000, parent=self.window())
+            self.__refreshStatus()
+            return
+
+        with open(self.__manifestPath(), "w", encoding="utf-8") as f:
+            json.dump({
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "gameDir": gameDir,
+                "files": installed,
+            }, f, ensure_ascii=False, indent=2)
+
+        msg = f"已替换 {len(installed)} 个文件"
+        if skipped:
+            msg += f"，跳过 {skipped} 个（游戏目录中不存在）"
+        InfoBar.success("安装完成", msg, orient=Qt.Horizontal,
+                        isClosable=True, position=InfoBarPosition.TOP_RIGHT,
+                        duration=4000, parent=self.window())
+        self.__refreshStatus()
+
+    def __onRestore(self):
+        if not self.__readManifest():
+            InfoBar.warning("提示", "当前没有已安装的地图", orient=Qt.Horizontal,
+                            isClosable=True, position=InfoBarPosition.TOP_RIGHT,
+                            duration=2500, parent=self.window())
+            return
+
+        ok, _ = self.__doRestore()
+        InfoBar.success("还原完成", f"已还原 {ok} 个文件为原版",
+                        orient=Qt.Horizontal, isClosable=True,
+                        position=InfoBarPosition.TOP_RIGHT,
+                        duration=3000, parent=self.window())
+        self.__refreshStatus()
+
+
+# ---------------------------------------------------------------------------
 # 工具箱主界面
 # ---------------------------------------------------------------------------
 
@@ -937,10 +1183,12 @@ class ToolkitInterface(SeraphineInterface):
         self.claimPage = ClaimPage(self)
         self.friendPage = FriendPage(self)
         self.skinPage = SkinPage(self)
+        self.mapPage = MapPage(self)
 
         self.stackedWidget.addWidget(self.claimPage)
         self.stackedWidget.addWidget(self.friendPage)
         self.stackedWidget.addWidget(self.skinPage)
+        self.stackedWidget.addWidget(self.mapPage)
 
         self.pivot.addItem(
             routeKey="claimPage", text=self.tr("领取工具"),
@@ -951,6 +1199,9 @@ class ToolkitInterface(SeraphineInterface):
         self.pivot.addItem(
             routeKey="skinPage", text=self.tr("黑科技！"),
             onClick=lambda: self.stackedWidget.setCurrentWidget(self.skinPage))
+        self.pivot.addItem(
+            routeKey="mapPage", text=self.tr("地图管理"),
+            onClick=lambda: self.stackedWidget.setCurrentWidget(self.mapPage))
         self.pivot.setCurrentItem("claimPage")
         self.stackedWidget.setCurrentIndex(0)
 

@@ -179,6 +179,10 @@ class Config(QConfig):
         "Other", "SearchHistory", ""
     )
 
+    # 地图管理: 游戏目录与地图包路径 (工具箱-地图管理页)
+    mapGameFolder = ConfigItem("Other", "MapGameFolder", "")
+    mapPackagePath = ConfigItem("Other", "MapPackagePath", "")
+
     enableGameStartMinimize = ConfigItem("General",
                                          "EnableGameStartMinimize", False,
                                          BoolValidator())
